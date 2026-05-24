@@ -1,0 +1,2 @@
+# biomister30
+biomisterのシナリオをスプレッドシートで作り、エンジンはClaudeなどのAIに任せる
