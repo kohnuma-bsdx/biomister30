@@ -1,0 +1,2 @@
+﻿id,step,phase,type,tilt_required,title,situation,question,correct_zone,correct_fb_title,correct_fb_body,correct_next,wrong_zone,wrong_fb_title,wrong_fb_body
+S02,2,吸引,drag,TRUE,古い培地を吸い取る,新しいチップを装着したオートピペットを持ちました。培養皿から古い培地を吸い取ります。,どのように吸い取りますか？,right_wall,正解！,皿を傾けると培地が端に集まり効率よく吸い取れます。細胞が育っている底面を直接刺激しないので安全です。,S03,center,細胞が剥がれます！,ピペット先端を細胞に直接当てると物理的な刺激で細胞が剥がれてしまいます（デタッチメント）。壁面の近くから吸い取りましょう。

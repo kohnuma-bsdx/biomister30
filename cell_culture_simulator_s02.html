@@ -1,0 +1,473 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>細胞培養シミュレーター — S02 吸引</title>
+<style>
+/* ========================================================
+   細胞培養シミュレーター S02 — スタンドアローン版
+   開発: Claude (Anthropic) + 共同研究者
+   --------------------------------------------------------
+   【Google Sheetsからシナリオを読み込む場合】
+   1. scenario_s02.csv を Google Sheets にインポート
+   2. ファイル → 共有 → ウェブに公開 → CSV → URLをコピー
+   3. 下の SHEETS_URL 定数に貼り付ける
+   4. USE_SHEETS = true にする
+   ======================================================== */
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  font-family: 'Hiragino Kaku Gothic ProN','Noto Sans JP',system-ui,sans-serif;
+  background: #f8fafc;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-height: 100vh;
+  padding: 12px;
+}
+#app { width: 100%; max-width: 600px; }
+#step-row {
+  display: flex; justify-content: center;
+  padding: 6px 0 4px;
+}
+.badge {
+  font-size: 11px; font-weight: 500;
+  padding: 3px 12px;
+  background: #e0f2fe; color: #0369a1;
+  border-radius: 8px;
+}
+#hint {
+  text-align: center; font-size: 13px; font-weight: 500;
+  min-height: 40px; padding: 6px 12px; line-height: 1.5;
+  color: #0f172a;
+}
+#cv {
+  display: block; width: 100%;
+  touch-action: none;
+  border-radius: 12px;
+  border: 1px solid #e2e8f0;
+}
+#ctrl { text-align: center; margin-top: 8px; }
+button {
+  padding: 7px 18px;
+  border-radius: 8px;
+  border: 1px solid #e2e8f0;
+  background: #fff;
+  font-size: 13px;
+  cursor: pointer;
+  font-family: inherit;
+}
+button:hover { background: #f1f5f9; }
+#sheets-status {
+  text-align: center;
+  font-size: 11px;
+  color: #64748b;
+  margin-top: 6px;
+}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="step-row"><span class="badge">STEP 2 / 6 — 吸引</span></div>
+  <div id="hint">培養皿の左端（●）をつかんで上にドラッグし、皿を傾けよう</div>
+  <canvas id="cv" width="560" height="370"></canvas>
+  <div id="ctrl"><button onclick="resetSim()">最初からやり直す</button></div>
+  <div id="sheets-status"></div>
+</div>
+
+<script>
+// ============================================================
+// ★ Google Sheets 連携設定
+//    USE_SHEETS = true にして SHEETS_URL を設定すると
+//    スプレッドシートからシナリオを動的に読み込みます
+// ============================================================
+const USE_SHEETS = false;
+const SHEETS_URL = 'https://docs.google.com/spreadsheets/d/e/YOUR_SHEET_ID/pub?gid=0&single=true&output=csv';
+
+// ============================================================
+// フォールバック用 埋め込みシナリオデータ
+// （USE_SHEETS=false のとき、またはSheets読み込み失敗時に使用）
+// ============================================================
+const EMBEDDED_SCENE = {
+  id:'S02', step:2, phase:'吸引', tilt:true,
+  title:'古い培地を吸い取る',
+  situation:'新しいチップを装着したオートピペットを持ちました。培養皿から古い培地を吸い取ります。',
+  question:'どのように吸い取りますか？',
+  correctZone:'right_wall',
+  correctFbTitle:'正解！',
+  correctFbBody:'皿を傾けると培地が端に集まり効率よく吸い取れます。細胞が育っている底面を直接刺激しないので安全です。',
+  correctNext:'S03',
+  wrongZone:'center',
+  wrongFbTitle:'細胞が剥がれます！',
+  wrongFbBody:'ピペット先端を細胞に直接当てると、物理的な刺激で細胞が剥がれてしまいます（デタッチメント）。壁面の近くから吸い取りましょう。'
+};
+
+// CSV パーサー
+function parseCSV(text) {
+  const [headerLine, ...rows] = text.trim().split('\n');
+  const headers = headerLine.split(',');
+  return rows.map(row => {
+    const vals = row.split(',');
+    const obj = {};
+    headers.forEach((h, i) => { obj[h.trim()] = (vals[i]||'').trim(); });
+    return obj;
+  });
+}
+
+// CSV → シーンオブジェクト変換
+function csvRowToScene(row) {
+  return {
+    id: row.id, step: parseInt(row.step), phase: row.phase,
+    tilt: row.tilt_required === 'TRUE',
+    title: row.title, situation: row.situation, question: row.question,
+    correctZone: row.correct_zone,
+    correctFbTitle: row.correct_fb_title, correctFbBody: row.correct_fb_body,
+    correctNext: row.correct_next,
+    wrongZone: row.wrong_zone,
+    wrongFbTitle: row.wrong_fb_title, wrongFbBody: row.wrong_fb_body
+  };
+}
+
+// シナリオ読み込み（Sheets or 埋め込み）
+let SCENE = EMBEDDED_SCENE;
+async function loadScene() {
+  const status = document.getElementById('sheets-status');
+  if (!USE_SHEETS) {
+    status.textContent = '📋 埋め込みシナリオを使用中（USE_SHEETS=true で Google Sheets に切替可能）';
+    return;
+  }
+  try {
+    status.textContent = '⏳ Google Sheets からシナリオを読み込み中...';
+    const res = await fetch(SHEETS_URL);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const csv = await res.text();
+    const rows = parseCSV(csv);
+    if (rows.length > 0) {
+      SCENE = csvRowToScene(rows[0]);
+      status.textContent = '✅ Google Sheets からシナリオを読み込みました';
+      // ヒントを更新
+      document.getElementById('hint').textContent = SCENE.tilt
+        ? '培養皿の左端（●）をつかんで上にドラッグし、皿を傾けよう'
+        : 'ピペットをつかんで培養皿へ運ぼう';
+    }
+  } catch(e) {
+    status.textContent = '⚠ Sheets 読み込み失敗 — 埋め込みデータで動作中 (' + e.message + ')';
+    SCENE = EMBEDDED_SCENE;
+  }
+}
+
+// ============================================================
+// シミュレーター本体
+// ============================================================
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const hint = document.getElementById('hint');
+const W = 560, H = 370;
+const HX = 428, HY = 274;
+const TA = 0.18, LN = 55;
+
+const ST = {WAIT:0,LIFT:1,DONE_TILT:2,DRAG:3,RIGHT:4,WRONG:5,ERR:6,ASPIRATE:7,DONE:8};
+let state = ST.WAIT, tilt = 0;
+let liftOn=false, liftSY=0, liftCY=0;
+let aspTs=0, aspT=0, errTs=0;
+
+const pip = {x:108,y:108,dX:108,dY:108,rW:11,bH:78,tH:26,liq:0,on:false,ox:0,oy:0};
+const dish = {cx:308,cy:274,rx:120,ry:27,liq:1.0};
+const HLX = dish.cx - dish.rx, HLY = dish.cy;
+
+function tiltedHandle() {
+  const dx = HLX - HX;
+  return { x: dx*Math.cos(TA)+HX, y: dx*Math.sin(TA)+HY };
+}
+function tipX(){ return pip.x; }
+function tipY(){ return pip.y+pip.bH+pip.tH; }
+
+function toXY(e) {
+  const r=cv.getBoundingClientRect(), s=r.width/W;
+  const src = e.touches?e.touches[0]:e.changedTouches?e.changedTouches[0]:e;
+  return { x:(src.clientX-r.left)/s, y:(src.clientY-r.top)/s };
+}
+function screenToLocal(sx,sy) {
+  const dx=sx-HX, dy=sy-HY;
+  return { x:dx*Math.cos(TA)+dy*Math.sin(TA)+HX, y:-dx*Math.sin(TA)+dy*Math.cos(TA)+HY };
+}
+function onHandle(x,y){ return Math.hypot(x-HLX,y-HLY)<32; }
+function onPip(x,y){ return Math.abs(x-pip.x)<=pip.rW+14&&y>=pip.y-22&&y<=pip.y+pip.bH+pip.tH+8; }
+function tipInRight() {
+  const l=screenToLocal(tipX(),tipY());
+  return l.x>dish.cx+dish.rx*0.42&&l.x<dish.cx+dish.rx+4&&Math.abs(l.y-dish.cy)<dish.ry*3.2;
+}
+function tipInCenter() {
+  const l=screenToLocal(tipX(),tipY());
+  return Math.abs(l.x-dish.cx)<dish.rx*0.36&&Math.abs(l.y-dish.cy)<dish.ry*3.2;
+}
+
+function rr(x,y,w,h,r) {
+  ctx.beginPath();
+  ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);
+  ctx.arcTo(x+w,y+h,x,y+h,r);ctx.arcTo(x,y+h,x,y,r);
+  ctx.arcTo(x,y,x+w,y,r);ctx.closePath();
+}
+
+function drawBg() {
+  ctx.fillStyle='#dbeafe';ctx.fillRect(0,0,W,H);
+  ctx.fillStyle='#e2e8f0';ctx.fillRect(0,310,W,60);
+  ctx.fillStyle='#cbd5e1';ctx.fillRect(0,308,W,5);
+  ctx.fillStyle='#93c5fd';ctx.font='11px sans-serif';
+  ctx.fillText('クリーンベンチ内  Clean bench',14,18);
+}
+function drawStand() {
+  ctx.fillStyle='#94a3b8';ctx.fillRect(pip.dX-2,220,4,88);
+  ctx.fillStyle='#64748b';rr(pip.dX-20,306,40,6,3);ctx.fill();
+}
+
+function dishBody(isTilted, ts) {
+  const {cx,cy,rx,ry,liq}=dish;
+  ctx.beginPath();ctx.ellipse(cx,cy,rx,ry,0,0,Math.PI*2);
+  ctx.fillStyle='#f8fafc';ctx.fill();
+  ctx.strokeStyle=(!isTilted&&state===ST.WAIT)?'#3b82f6':'#94a3b8';
+  ctx.lineWidth=2.5;ctx.stroke();
+  if(liq>0.01){
+    ctx.save();
+    ctx.beginPath();ctx.ellipse(cx,cy,rx-4,ry-2,0,0,Math.PI*2);ctx.clip();
+    const mLeft=isTilted?cx-rx+rx*0.78:cx-rx;
+    ctx.fillStyle='#fda4af';ctx.globalAlpha=0.35+liq*0.5;
+    ctx.fillRect(mLeft,cy-ry-2,rx*2,ry*4);ctx.restore();
+  }
+  if(isTilted&&liq>0.01){
+    ctx.save();ctx.beginPath();ctx.ellipse(cx,cy,rx-4,ry-2,0,0,Math.PI*2);ctx.clip();
+    const lx=cx-rx+rx*0.78;
+    ctx.strokeStyle='rgba(249,168,212,0.65)';ctx.lineWidth=1.5;
+    ctx.beginPath();ctx.moveTo(lx,cy-ry+2);ctx.lineTo(lx,cy+ry-2);ctx.stroke();
+    ctx.restore();
+  }
+  if(isTilted&&liq>0.25){
+    ctx.globalAlpha=liq*0.5;
+    [[296,272],[314,269],[334,274],[308,277],[326,271]].forEach(([x,y])=>{
+      ctx.beginPath();ctx.ellipse(x,y,5,3,0,0,Math.PI*2);ctx.fillStyle='#e11d48';ctx.fill();
+    });ctx.globalAlpha=1;
+  }
+  if(isTilted&&(state===ST.DONE_TILT||state===ST.DRAG)){
+    const tz=cx+rx*0.65,p=0.4+0.3*Math.sin(ts/300);
+    ctx.strokeStyle=`rgba(21,128,61,${p})`;ctx.setLineDash([4,3]);ctx.lineWidth=2;
+    ctx.beginPath();ctx.arc(tz,cy,14,0,Math.PI*2);ctx.stroke();ctx.setLineDash([]);
+    if(state===ST.DONE_TILT){
+      ctx.fillStyle='#14532d';ctx.font='bold 10px sans-serif';ctx.textAlign='center';
+      ctx.fillText('ここへ！',tz,cy-20);ctx.textAlign='left';
+    }
+  }
+  if(isTilted&&state===ST.RIGHT){
+    const p=0.35+0.25*Math.sin(ts/180);
+    ctx.strokeStyle=`rgba(21,128,61,${p})`;ctx.lineWidth=3;
+    ctx.beginPath();ctx.ellipse(cx,cy,rx+6,ry+6,0,0,Math.PI*2);ctx.stroke();
+  }
+  if(isTilted&&(state===ST.WRONG||state===ST.ERR)){
+    ctx.save();ctx.beginPath();
+    ctx.ellipse(cx-rx*0.05,cy,rx*0.4,ry+2,0,0,Math.PI*2);
+    ctx.fillStyle='rgba(220,38,38,0.22)';ctx.fill();ctx.restore();
+  }
+  if(liq<0.05){
+    ctx.fillStyle='#15803d';ctx.font='bold 10px sans-serif';ctx.textAlign='center';
+    ctx.fillText('吸引完了！',cx,cy+4);ctx.textAlign='left';
+  }
+}
+
+function drawDish(ts) {
+  if(tilt===0){
+    ctx.save();ctx.globalAlpha=0.15;
+    ctx.beginPath();ctx.ellipse(dish.cx+3,dish.cy+7,dish.rx,dish.ry,0,0,Math.PI*2);
+    ctx.fillStyle='#334155';ctx.fill();ctx.restore();
+    dishBody(false,ts);
+    drawHandle(ts);
+    ctx.fillStyle='#64748b';ctx.font='10px sans-serif';ctx.textAlign='center';
+    ctx.fillText('35mm 培養皿（旧培地）',dish.cx,dish.cy+dish.ry+16);ctx.textAlign='left';
+  } else {
+    ctx.save();ctx.translate(HX,HY);ctx.rotate(TA);ctx.translate(-HX,-HY);
+    dishBody(true,ts);ctx.restore();
+    const th=tiltedHandle();
+    ctx.strokeStyle='#64748b';ctx.lineWidth=1.5;
+    ctx.beginPath();ctx.moveTo(th.x-18,th.y+16);ctx.lineTo(th.x-18,th.y-4);ctx.stroke();
+    ctx.fillStyle='#64748b';ctx.beginPath();
+    ctx.moveTo(th.x-18,th.y-10);ctx.lineTo(th.x-23,th.y-4);ctx.lineTo(th.x-13,th.y-4);
+    ctx.closePath();ctx.fill();
+    ctx.fillStyle='#475569';ctx.font='9px sans-serif';ctx.textAlign='center';
+    ctx.fillText('高い',th.x-18,th.y+26);
+    ctx.fillText('低い',HX+2,dish.cy+32);
+    ctx.fillText('（培地が集まる）',HX+2,dish.cy+42);ctx.textAlign='left';
+    ctx.fillStyle='#64748b';ctx.font='10px sans-serif';ctx.textAlign='center';
+    ctx.fillText('35mm 培養皿（旧培地）',dish.cx+16,dish.cy+dish.ry+18);ctx.textAlign='left';
+  }
+}
+
+function drawHandle(ts) {
+  if(tilt!==0)return;
+  const progress=liftOn?Math.min(1,(liftSY-liftCY)/LN):0;
+  const pulse=0.45+0.35*Math.sin(ts/380);
+  if(!liftOn){
+    ctx.strokeStyle=`rgba(59,130,246,${pulse})`;ctx.lineWidth=2;
+    ctx.beginPath();ctx.arc(HLX,HLY,18,0,Math.PI*2);ctx.stroke();
+    ctx.fillStyle='#1d4ed8';ctx.font='bold 10px sans-serif';ctx.textAlign='center';
+    ctx.fillText('↑ ドラッグ',HLX,HLY-26);ctx.textAlign='left';
+  } else {
+    ctx.strokeStyle='#94a3b8';ctx.lineWidth=1;ctx.strokeRect(HLX-8,HLY-LN,16,LN);
+    const fillH=Math.max(0,Math.min(LN,liftSY-liftCY));
+    if(fillH>0){ctx.fillStyle=progress>=1?'#16a34a':'#3b82f6';ctx.fillRect(HLX-6,HLY-fillH,12,fillH);}
+    ctx.fillStyle=progress>=1?'#14532d':'#1d4ed8';ctx.font='bold 9px sans-serif';ctx.textAlign='center';
+    ctx.fillText(progress>=1?'OK! 離して':'もう少し↑',HLX,HLY-LN-8);ctx.textAlign='left';
+  }
+  ctx.fillStyle='#64748b';
+  [-5,0,5].forEach(dy=>{ctx.beginPath();ctx.arc(HLX,HLY+dy,2,0,Math.PI*2);ctx.fill();});
+}
+
+function drawPipette() {
+  const {x,y,rW,bH,tH,liq}=pip;
+  ctx.fillStyle='#475569';rr(x-rW-2,y-16,rW*2+4,16,5);ctx.fill();
+  ctx.fillStyle='#e2e8f0';rr(x-rW,y,rW*2,bH,8);ctx.fill();
+  ctx.strokeStyle='#94a3b8';ctx.lineWidth=1.5;rr(x-rW,y,rW*2,bH,8);ctx.stroke();
+  if(liq>0.01){
+    const lH=bH*0.62*liq;
+    ctx.save();rr(x-rW+2,y+2,rW*2-4,bH-4,6);ctx.clip();
+    ctx.fillStyle='#fda4af';ctx.globalAlpha=0.55+liq*0.35;
+    ctx.fillRect(x-rW,y+bH-lH,rW*2,lH);ctx.restore();ctx.globalAlpha=1;
+  }
+  ctx.fillStyle='#94a3b8';ctx.font='bold 8px sans-serif';ctx.textAlign='center';
+  ctx.fillText('2mL',x,y+bH*0.5+3);ctx.textAlign='left';
+  ctx.strokeStyle='rgba(255,255,255,0.5)';ctx.lineWidth=2;
+  ctx.beginPath();ctx.moveTo(x-rW+4,y+6);ctx.lineTo(x-rW+4,y+bH-6);ctx.stroke();
+  ctx.fillStyle='#94a3b8';
+  ctx.beginPath();ctx.moveTo(x-rW+2,y+bH);ctx.lineTo(x+rW-2,y+bH);
+  ctx.lineTo(x+3,y+bH+tH);ctx.lineTo(x-3,y+bH+tH);ctx.closePath();
+  ctx.fill();ctx.strokeStyle='#64748b';ctx.lineWidth=1;ctx.stroke();
+  if(state===ST.RIGHT){
+    const g=0.7+0.3*Math.sin(Date.now()/130);
+    ctx.strokeStyle=`rgba(21,128,61,${g})`;ctx.lineWidth=3;
+    ctx.beginPath();ctx.arc(x,y+bH+tH,7,0,Math.PI*2);ctx.stroke();
+  }
+  if(state===ST.WRONG||state===ST.ERR){
+    ctx.strokeStyle='rgba(220,38,38,0.8)';ctx.lineWidth=3;
+    ctx.beginPath();ctx.arc(x,y+bH+tH,7,0,Math.PI*2);ctx.stroke();
+  }
+  if(state===ST.DONE_TILT){
+    ctx.fillStyle='#3b82f6';ctx.font='bold 10px sans-serif';ctx.textAlign='center';
+    ctx.fillText('ここをつかむ',x,y-22);
+    ctx.beginPath();ctx.moveTo(x,y-10);ctx.lineTo(x-5,y-17);ctx.lineTo(x+5,y-17);
+    ctx.closePath();ctx.fillStyle='#3b82f6';ctx.fill();ctx.textAlign='left';
+  }
+}
+
+function drawStream() {
+  if(state!==ST.ASPIRATE)return;
+  const al=Math.max(0,1-aspT*2.2);if(al<0.02)return;
+  ctx.save();ctx.globalAlpha=al;ctx.strokeStyle='#fda4af';ctx.lineWidth=5;
+  ctx.setLineDash([8,5]);ctx.beginPath();
+  ctx.moveTo(dish.cx+dish.rx*0.6,dish.cy);
+  ctx.quadraticCurveTo((tipX()+dish.cx+dish.rx*0.4)/2,(tipY()+dish.cy)/2-25,tipX(),tipY());
+  ctx.stroke();ctx.setLineDash([]);ctx.restore();
+}
+
+function drawErrMsg(ts) {
+  if(state!==ST.ERR)return;
+  const al=Math.max(0,1-(ts-errTs)/900);if(al<0.05)return;
+  ctx.save();ctx.globalAlpha=al;
+  rr(W/2-150,H/2-30,300,60,10);ctx.fillStyle='rgba(254,226,226,0.97)';ctx.fill();
+  ctx.strokeStyle='#dc2626';ctx.lineWidth=1.5;rr(W/2-150,H/2-30,300,60,10);ctx.stroke();
+  ctx.fillStyle='#991b1b';ctx.font='bold 13px sans-serif';ctx.textAlign='center';
+  ctx.fillText(SCENE.wrongFbTitle,W/2,H/2-8);
+  ctx.font='11px sans-serif';ctx.fillStyle='#b91c1c';
+  const words=SCENE.wrongFbBody;
+  ctx.fillText(words.length>28?words.slice(0,28)+'…':words,W/2,H/2+10);
+  ctx.textAlign='left';ctx.restore();
+}
+
+function drawDone() {
+  if(state!==ST.DONE)return;
+  ctx.save();ctx.globalAlpha=0.1;ctx.fillStyle='#15803d';ctx.fillRect(0,0,W,H);ctx.restore();
+  rr(W/2-148,H/2-50,296,100,12);ctx.fillStyle='rgba(240,253,244,0.97)';ctx.fill();
+  ctx.strokeStyle='#16a34a';ctx.lineWidth=1.5;rr(W/2-148,H/2-50,296,100,12);ctx.stroke();
+  ctx.fillStyle='#14532d';ctx.font='bold 15px sans-serif';ctx.textAlign='center';
+  ctx.fillText(SCENE.correctFbTitle,W/2,H/2-18);
+  ctx.font='11px sans-serif';ctx.fillStyle='#166534';
+  ctx.fillText(SCENE.correctFbBody.length>28?SCENE.correctFbBody.slice(0,28)+'…':SCENE.correctFbBody,W/2,H/2+4);
+  ctx.fillText('次: '+SCENE.correctNext+' へ',W/2,H/2+24);
+  ctx.textAlign='left';
+}
+
+const HINTS = {
+  [ST.WAIT]:'培養皿の左端（●）をつかんで上にドラッグし、皿を傾けよう',
+  [ST.LIFT]:'上にドラッグ — バーが緑になったら指を離して！',
+  [ST.DONE_TILT]:'ピペットをつかんで、培地が集まった右の壁際（緑の丸）へ運ぼう',
+  [ST.DRAG]:'右の壁際を目指そう ／ 中央はNG',
+  [ST.RIGHT]:'ここで離して！壁際から吸引 — 正しい位置です',
+  [ST.WRONG]:'⚠ 細胞の上です — もっと右の壁際へ',
+  [ST.ERR]:'壁際へ移動させてから離してください',
+  [ST.ASPIRATE]:'吸引中...',
+  [ST.DONE]:'完了！皿を傾けて壁際から吸引する操作をマスターしました'
+};
+
+function loop(ts) {
+  ctx.clearRect(0,0,W,H);
+  drawBg();drawStand();drawDish(ts);drawStream();drawPipette();drawErrMsg(ts);drawDone();
+  hint.textContent=HINTS[state]||'';
+  hint.style.color=state===ST.DONE||state===ST.RIGHT?'#15803d':
+                   state===ST.WRONG||state===ST.ERR?'#b91c1c':'#0f172a';
+  if(state===ST.ERR&&ts-errTs>950){
+    pip.x=pip.dX;pip.y=pip.dY;pip.on=false;pip.liq=0;state=ST.DONE_TILT;
+  }
+  if(state===ST.ASPIRATE){
+    aspT=Math.min((ts-aspTs)/1600,1);
+    dish.liq=1-aspT;pip.liq=aspT;
+    if(aspT>=1){state=ST.DONE;dish.liq=0;pip.liq=1;}
+  }
+  requestAnimationFrame(loop);
+}
+
+function onDown(e){
+  e.preventDefault();
+  if(state===ST.ASPIRATE||state===ST.DONE)return;
+  const {x,y}=toXY(e);
+  if(state===ST.WAIT&&onHandle(x,y)){liftOn=true;liftSY=y;liftCY=y;state=ST.LIFT;return;}
+  if(state===ST.DONE_TILT&&onPip(x,y)){pip.on=true;pip.ox=x-pip.x;pip.oy=y-pip.y;state=ST.DRAG;cv.style.cursor='grabbing';}
+}
+function onMove(e){
+  e.preventDefault();const{x,y}=toXY(e);
+  if(liftOn){liftCY=y;return;}
+  if(!pip.on)return;
+  pip.x=Math.max(pip.rW+5,Math.min(W-pip.rW-5,x-pip.ox));
+  pip.y=Math.max(18,Math.min(H-pip.bH-pip.tH-8,y-pip.oy));
+  if(tipInRight())state=ST.RIGHT;
+  else if(tipInCenter())state=ST.WRONG;
+  else state=ST.DRAG;
+}
+function onUp(e){
+  e.preventDefault();
+  if(liftOn){
+    const prog=(liftSY-liftCY)/LN;liftOn=false;
+    if(prog>=1){tilt=1;state=ST.DONE_TILT;}else{tilt=0;state=ST.WAIT;}return;
+  }
+  if(!pip.on)return;
+  pip.on=false;cv.style.cursor='default';
+  if(state===ST.RIGHT){
+    pip.x=dish.cx+dish.rx*0.61;pip.y=dish.cy-dish.ry*1.4-pip.bH-pip.tH;
+    state=ST.ASPIRATE;aspTs=performance.now();aspT=0;
+  }else if(state===ST.WRONG){errTs=performance.now();state=ST.ERR;}
+  else{pip.x=pip.dX;pip.y=pip.dY;state=ST.DONE_TILT;}
+}
+
+function resetSim(){
+  state=ST.WAIT;tilt=0;aspT=0;liftOn=false;
+  pip.x=pip.dX;pip.y=pip.dY;pip.on=false;pip.liq=0;
+  dish.liq=1.0;cv.style.cursor='default';
+}
+
+cv.addEventListener('mousedown',onDown,{passive:false});
+cv.addEventListener('mousemove',onMove,{passive:false});
+cv.addEventListener('mouseup',onUp,{passive:false});
+cv.addEventListener('touchstart',onDown,{passive:false});
+cv.addEventListener('touchmove',onMove,{passive:false});
+cv.addEventListener('touchend',onUp,{passive:false});
+
+// 起動
+loadScene().then(()=>requestAnimationFrame(loop));
+</script>
+</body>
+</html>
